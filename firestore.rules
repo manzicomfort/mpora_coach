@@ -1,0 +1,25 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Hotspot events: any signed-in (anonymous) client may add one, nobody can edit or delete.
+    // Events carry no user id, so the dashboard shows places, not people.
+    match /events/{id} {
+      allow read: if request.auth != null;
+      allow create: if request.auth != null
+        && request.resource.data.type in ['violation', 'report']
+        && request.resource.data.lat is number && request.resource.data.lat >= -90 && request.resource.data.lat <= 90
+        && request.resource.data.lon is number && request.resource.data.lon >= -180 && request.resource.data.lon <= 180
+        && request.resource.data.ts is timestamp
+        && (!('note' in request.resource.data) || request.resource.data.note.size() <= 300);
+      allow update, delete: if false;
+    }
+
+    // Trip summaries belong to the signed-in user.
+    match /mpora_trips/{id} {
+      allow create: if request.auth != null && request.resource.data.uid == request.auth.uid;
+      allow read: if request.auth != null && resource.data.uid == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}

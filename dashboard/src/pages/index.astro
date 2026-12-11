@@ -1,0 +1,248 @@
+---
+const mapboxToken = import.meta.env.PUBLIC_MAPBOX_TOKEN ?? '';
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Mpora Hotspots</title>
+    <link rel="icon" href="/mpora_logo.png" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <img src="/mpora_logo.png" alt="Mpora logo" width="48" height="48" />
+        <div>
+          <h1>Mpora hotspots</h1>
+          <p class="sub">Where drivers exceed the limit and where the limit shown is reported wrong</p>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="seg" role="group" aria-label="Data source">
+          <button id="src-mock" class="on" type="button">Mock data</button>
+          <button id="src-live" type="button">Live (Firebase)</button>
+        </div>
+        <span id="status" class="status" role="status">Mock data</span>
+      </div>
+    </header>
+
+    <main>
+      <section class="cards" aria-label="Summary">
+        <div class="card"><span>Events</span><b id="k-total">0</b></div>
+        <div class="card v"><span>Violations</span><b id="k-viol">0</b></div>
+        <div class="card r"><span>Incorrect-limit reports</span><b id="k-rep">0</b></div>
+        <div class="card"><span>Hotspot areas</span><b id="k-hot">0</b></div>
+      </section>
+
+      <section class="grid">
+        <div class="mapwrap">
+          <div id="map" aria-label="Hotspot map"></div>
+          <div id="nomap" class="nomap" hidden>
+            Add <code>PUBLIC_MAPBOX_TOKEN</code> to <code>.env</code> to show the live map.
+          </div>
+          <div class="legend">
+            <i class="dot high"></i>High <i class="dot medium"></i>Medium <i class="dot low"></i>Low
+            <span class="note">Circle size = events in the ~220 m cell</span>
+          </div>
+        </div>
+
+        <div class="tablewrap">
+          <h2>Top hotspots</h2>
+          <table>
+            <thead>
+              <tr><th>#</th><th>Location</th><th>Viol.</th><th>Reports</th><th>Max over</th></tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <script define:vars={{ mapboxToken }} is:inline>
+      window.__MAPBOX_TOKEN__ = mapboxToken;
+    </script>
+
+    <script>
+      import mapboxgl from 'mapbox-gl';
+      import 'mapbox-gl/dist/mapbox-gl.css';
+      import { aggregate, severity, summarize, type MporaEvent, type Hotspot } from '../lib/hotspots';
+      import { generateMock, MOCK_CLUSTERS } from '../lib/mock';
+      import { firebaseConfigured, subscribeEvents } from '../lib/firebase';
+
+      const token: string = (window as any).__MAPBOX_TOKEN__ || '';
+      const $ = (id: string) => document.getElementById(id)!;
+      const COLORS = { high: '#dc2626', medium: '#f57c00', low: '#16a34a' };
+
+      let map: mapboxgl.Map | null = null;
+      let mapReady = false;
+      let unsubscribe: (() => void) | null = null;
+      let latest: Hotspot[] = [];
+
+      if (token) {
+        mapboxgl.accessToken = token;
+        map = new mapboxgl.Map({
+          container: 'map',
+          style: 'mapbox://styles/mapbox/streets-v12',
+          center: [30.6545, -0.6072],
+          zoom: 11,
+        });
+        map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), 'top-right');
+        map.on('load', () => {
+          map!.addSource('hot', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+          map!.addLayer({
+            id: 'hot-circles',
+            type: 'circle',
+            source: 'hot',
+            paint: {
+              'circle-color': ['match', ['get', 'sev'], 'high', COLORS.high, 'medium', COLORS.medium, COLORS.low],
+              'circle-opacity': 0.55,
+              'circle-stroke-color': '#0f172a',
+              'circle-stroke-width': 1,
+              'circle-radius': ['interpolate', ['linear'], ['get', 'score'], 1, 8, 20, 26, 60, 44],
+            },
+          });
+          const popup = new mapboxgl.Popup({ closeButton: false, closeOnMove: true });
+          map!.on('click', 'hot-circles', (e) => {
+            const p = e.features![0].properties as any;
+            popup
+              .setLngLat((e.features![0].geometry as any).coordinates)
+              .setHTML(`<b>${p.violations}</b> violations, <b>${p.reports}</b> reports<br/>max ${p.maxOver} km/h over`)
+              .addTo(map!);
+          });
+          map!.on('mouseenter', 'hot-circles', () => (map!.getCanvas().style.cursor = 'pointer'));
+          map!.on('mouseleave', 'hot-circles', () => (map!.getCanvas().style.cursor = ''));
+          mapReady = true;
+          drawMap();
+        });
+      } else {
+        $('nomap').hidden = false;
+      }
+
+      function nameFor(h: Hotspot): string {
+        let best: { name: string; d: number } | null = null;
+        for (const c of MOCK_CLUSTERS) {
+          const d = Math.hypot(c.lat - h.lat, c.lon - h.lon);
+          if (!best || d < best.d) best = { name: c.name, d };
+        }
+        return best && best.d < 0.008 ? best.name : `${h.lat.toFixed(4)}, ${h.lon.toFixed(4)}`;
+      }
+
+      function drawMap() {
+        if (!map || !mapReady) return;
+        const max = latest[0]?.score ?? 0;
+        const features = latest.map((h) => ({
+          type: 'Feature' as const,
+          geometry: { type: 'Point' as const, coordinates: [h.lon, h.lat] },
+          properties: { score: h.score, violations: h.violations, reports: h.reports, maxOver: h.maxOverKmh, sev: severity(h.score, max) },
+        }));
+        (map.getSource('hot') as mapboxgl.GeoJSONSource).setData({ type: 'FeatureCollection', features });
+        if (latest.length) {
+          const b = new mapboxgl.LngLatBounds();
+          latest.forEach((h) => b.extend([h.lon, h.lat]));
+          map.fitBounds(b, { padding: 60, maxZoom: 14, duration: 600 });
+        }
+      }
+
+      function render(events: MporaEvent[]) {
+        latest = aggregate(events);
+        const s = summarize(events);
+        $('k-total').textContent = String(s.total);
+        $('k-viol').textContent = String(s.violations);
+        $('k-rep').textContent = String(s.reports);
+        $('k-hot').textContent = String(latest.length);
+        const max = latest[0]?.score ?? 0;
+        $('rows').innerHTML = latest
+          .slice(0, 10)
+          .map(
+            (h, i) =>
+              `<tr><td>${i + 1}</td><td><i class="dot ${severity(h.score, max)}"></i>${nameFor(h)}</td><td>${h.violations}</td><td>${h.reports}</td><td>${h.maxOverKmh ? '+' + h.maxOverKmh : '-'}</td></tr>`,
+          )
+          .join('') || '<tr><td colspan="5" class="empty">No events yet</td></tr>';
+        drawMap();
+      }
+
+      function setStatus(text: string, bad = false) {
+        const el = $('status');
+        el.textContent = text;
+        el.classList.toggle('bad', bad);
+      }
+
+      function setSource(src: 'mock' | 'live') {
+        unsubscribe?.();
+        unsubscribe = null;
+        $('src-mock').classList.toggle('on', src === 'mock');
+        $('src-live').classList.toggle('on', src === 'live');
+        if (src === 'mock') {
+          render(generateMock(400, 42));
+          setStatus('Mock data (400 generated events)');
+          return;
+        }
+        if (!firebaseConfigured) {
+          setStatus('Firebase not configured: add PUBLIC_FIREBASE_* to .env', true);
+          render([]);
+          return;
+        }
+        setStatus('Connecting...');
+        subscribeEvents(
+          (events) => {
+            render(events);
+            setStatus(`Live: ${events.length} events`);
+          },
+          (msg) => setStatus('Firebase error: ' + msg, true),
+        )
+          .then((u) => (unsubscribe = u))
+          .catch((e) => setStatus('Firebase error: ' + e.message, true));
+      }
+
+      $('src-mock').addEventListener('click', () => setSource('mock'));
+      $('src-live').addEventListener('click', () => setSource('live'));
+      setSource('mock');
+    </script>
+
+    <style is:global>
+      :root {
+        --bg: #ffffff; --surface: #f1f5f9; --border: #cbd5e1; --muted: #64748b; --text: #0f172a;
+        --safe: #16a34a; --warn: #f57c00; --viol: #dc2626;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+      header { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--border); }
+      .brand { display: flex; align-items: center; gap: 12px; }
+      .brand img { border-radius: 10px; }
+      h1 { margin: 0; font-size: 1.4rem; }
+      h2 { margin: 0 0 8px; font-size: 1rem; }
+      .sub { margin: 2px 0 0; color: var(--muted); font-size: .9rem; }
+      .controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+      .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; }
+      .seg button { background: transparent; color: var(--muted); border: 0; padding: 8px 14px; cursor: pointer; font: inherit; }
+      .seg button.on { background: #007f2e; color: #fff; font-weight: 600; }
+      .status { color: var(--muted); font-size: .85rem; }
+      .status.bad { color: var(--viol); }
+      main { padding: 16px 20px 28px; max-width: 1280px; margin: 0 auto; }
+      .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
+      .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+      .card span { display: block; color: var(--muted); font-size: .8rem; }
+      .card b { font-size: 1.7rem; }
+      .card.v b { color: var(--viol); }
+      .card.r b { color: var(--warn); }
+      .grid { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+      @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+      .mapwrap { position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; min-height: 420px; }
+      #map { position: absolute; inset: 0; }
+      .nomap[hidden] { display: none; }
+      .nomap { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; padding: 24px; color: var(--muted); }
+      .legend { position: absolute; left: 10px; bottom: 10px; background: rgba(255,255,255,.92); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: .78rem; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+      .legend .note { color: var(--muted); }
+      .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+      .dot.high { background: var(--viol); } .dot.medium { background: var(--warn); } .dot.low { background: var(--safe); }
+      .tablewrap { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; overflow-x: auto; }
+      table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+      th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); }
+      th { color: var(--muted); font-weight: 500; }
+      td.empty { color: var(--muted); text-align: center; }
+      code { background: #e2e8f0; padding: 2px 5px; border-radius: 4px; }
+      .mapboxgl-popup-content { color: #0f172a; }
+    </style>
+  </body>
+</html>

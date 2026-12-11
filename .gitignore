@@ -1,0 +1,12 @@
+android/local.properties
+android/app/google-services.json
+android/build
+android/app/build
+android/.gradle
+android/.idea
+dashboard/node_modules
+dashboard/dist
+dashboard/.astro
+dashboard/.env
+.firebase
+android/.kotlin

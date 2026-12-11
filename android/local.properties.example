@@ -1,0 +1,9 @@
+## Copy to local.properties (never commit it)
+sdk.dir=/home/YOU/Android
+
+# Mapbox public token (pk.*) used by the app at runtime
+MAPBOX_PUBLIC_TOKEN=pk.YOUR_PUBLIC_TOKEN
+
+# Mapbox secret token (sk.*, scope DOWNLOADS:READ) used by Gradle to download the SDK.
+# Leave it unset first: recent Mapbox releases may download without it.
+MAPBOX_DOWNLOADS_TOKEN=sk.YOUR_SECRET_DOWNLOADS_TOKEN
